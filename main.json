@@ -1,13 +1,13 @@
 {
   "schema_version": 4,
-  "version": 236,
-  "updated_at": "2026-11-29T06:48:07Z",
+  "version": 237,
+  "updated_at": "2026-11-29T07:09:18Z",
   "primary_source": "github_raw",
   "base_url": "https://raw.githubusercontent.com/ZarNiTho/NUT/main/",
   "stats": {
     "deduped_qc_loaders": 1223,
     "ui_visible_loaders": 509,
-    "auto_detect_only_loaders": 761,
+    "auto_detect_only_loaders": 763,
     "mtk_da": 6,
     "mtk_payloads": 8,
     "mtk_preloaders": 484,
