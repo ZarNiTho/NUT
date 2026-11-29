@@ -1,14 +1,6 @@
 #!/usr/bin/env python3
 """
-Dual-Repo Unified Manifest & Catalog Builder for ZarNiTho/NUT + ZarNiTho/Qualcomm_Loaders.
-Scans .elf, .mbn, .bin, .melf (plus extensionless ELF loaders, MTK .h targets, SPD .xml configs),
-extracts real ELF/MBN HW_ID/PK_HASH/ELF-class metadata, deduplicates by SHA-256 while merging
-model aliases, pairs VIP digest/sig bundles, and emits:
-  - final_qc.json
-  - spd_manifest.json
-  - main.json
-  - appcatlog.json
-  - report.txt
+Tri-Repo Unified Manifest & Catalog Builder (Encrypted NUT + Encrypted QC + Raw Qualcomm_Loaders).
 """
 
 from __future__ import annotations
@@ -18,7 +10,6 @@ import hashlib
 import json
 import os
 import re
-import struct
 import sys
 import xml.etree.ElementTree as ET
 from collections import Counter, defaultdict
@@ -37,7 +28,7 @@ SKIP_DIRS = {
     "node_modules",
     "__pycache__",
     ".pytest_cache",
-    "wiko",  # Root WIKO duplicates Spd/WIKO inside NUT
+    "wiko",
 }
 
 SKIP_PATH_SUBSTRINGS = (
@@ -48,9 +39,7 @@ SKIP_PATH_SUBSTRINGS = (
 )
 
 ARCHIVE_EXTS = {".tar", ".zip", ".rar", ".tgz", ".7z", ".gz", ".xz"}
-QC_BINARY_EXTS = {".elf", ".mbn", ".bin", ".melf"}
-MTK_EXTS = {".bin", ".img", ".h"}
-SPD_EXTS = {".bin", ".xml"}
+QC_BINARY_EXTS = {".elf", ".mbn", ".bin", ".melf", ".loader"}
 GENERATED_FILES = {
     "main.json",
     "final_qc.json",
@@ -61,7 +50,6 @@ GENERATED_FILES = {
 }
 CATALOG_CANDIDATES = ("device_catalogue.json", "device_catalog.json")
 
-# Bidirectional SoC <-> 24-bit MSM_HWID / SOC_HW mapping (synced with QualcommConfig.kt)
 SOC_TO_HWID8: dict[str, list[str]] = {
     "MSM8909": ["009600E1"],
     "MSM8909W": ["000510E1", "000520E1"],
@@ -201,7 +189,6 @@ MTK_CHIP_RE = re.compile(r"MT\d{4}[A-Z]?", re.I)
 CERT_OU_HWID_RE = re.compile(rb"01\s+([0-9A-Fa-f]{16})\s+HW_ID")
 CERT_OU_OEM_RE = re.compile(rb"03\s+([0-9A-Fa-f]{4,8})\s+OEM_ID")
 CERT_OU_MODEL_RE = re.compile(rb"04\s+([0-9A-Fa-f]{4,8})\s+MODEL_ID")
-CERT_OU_SERIAL_RE = re.compile(rb"(?:06|07)\s+([0-9A-Fa-f]{8,16})\s+SERIAL")
 
 
 def norm(v: Any) -> str:
@@ -266,8 +253,6 @@ def parse_elf_and_cert_meta(data: bytes) -> dict[str, Any]:
         ei_class = data[4]
         meta["format"] = "ELF"
         meta["elf_class"] = 32 if ei_class == 1 else (64 if ei_class == 2 else 0)
-        # Extract MBN v3/v5/v6 certificate hash-table segment if small header exists
-        # and scan certificate OU strings anywhere in first 2MB
     elif not is_plain_ascii(data[:256]) and not is_mtk_binary_header(data):
         meta["format"] = "MBN"
 
@@ -288,7 +273,6 @@ def parse_elf_and_cert_meta(data: bytes) -> dict[str, Any]:
         if m_mod:
             meta["model_id"] = m_mod.group(1).decode("ascii").upper().zfill(4)[-4:]
 
-    # Also detect embedded Qualcomm root cert SHA256 if X.509 DER exists
     idx = scan.find(b"HW_ID")
     if idx != -1 and "hwid_full" not in meta:
         snippet = scan[max(0, idx - 32) : idx + 32]
@@ -335,14 +319,12 @@ def extract_models_and_bit(rel: str, brand: str) -> tuple[list[str], str]:
         if bval:
             bit = f"BIT{bval}"
 
-    # Xiaomi / FirehoseLoaders clean human names
     low = rel.lower()
-    if any(k in low for k in ("bl/", "xiaomi/", "mi/", "redmi", "poco/", "mix/", "pad/")):
+    if any(k in low for k in ("bl/", "xiaomi/", "mi/", "redmi", "poco/", "mix/", "pad/", "oppo/", "vivo/", "iqoo/", "realme/", "oneplus/", "honor/", "huawei/", "motorola/", "lenovo/", "nothing/")):
         clean_stem = re.sub(r"\(\d+(?:st|nd|rd|th)\s+firehose\)", "", stem, flags=re.I).strip()
         if clean_stem and not QC_FILENAME_RE.match(clean_stem):
             models.append(clean_stem)
 
-    # _fhprg_<model>.bin tail
     tail_m = re.search(r"_fhprg_(?:peek_)?([a-z0-9_]+)$", stem, re.I)
     if tail_m:
         tail = tail_m.group(1)
@@ -375,12 +357,18 @@ def infer_qc_brand(rel: str, oem_id: str = "") -> str:
         return "asus_wingtech"
     if "zte" in joined:
         return "zte"
-    if "huawei" in joined:
+    if "huawei" in joined or "honor" in joined:
         return "huawei"
     if "lg/" in joined:
         return "lg"
     if "tcl/" in joined:
         return "tcl"
+    if "nothing" in joined:
+        return "nothing"
+    if "meizu" in joined:
+        return "meizu"
+    if "infinix" in joined:
+        return "infinix"
     oem_map = {
         "0004": "zte",
         "0015": "huawei",
@@ -428,7 +416,9 @@ def infer_storage_type(rel: str, soc: str) -> str:
     return "eMMC/UFS"
 
 
-def find_vip_companions(dir_path: Path, repo_root: Path, repo_name: str, branch: str) -> tuple[str, str]:
+def find_vip_companions(
+    dir_path: Path, repo_root: Path, repo_name: str, branch: str, encrypted: bool = False
+) -> tuple[str, str]:
     digest_url = ""
     sig_url = ""
     if not dir_path.is_dir():
@@ -438,6 +428,8 @@ def find_vip_companions(dir_path: Path, repo_root: Path, repo_name: str, branch:
             continue
         sn = sibling.name.lower()
         rel_s = sibling.relative_to(repo_root).as_posix()
+        if encrypted and not rel_s.endswith(".enc"):
+            rel_s += ".enc"
         if "digest" in sn and not digest_url:
             digest_url = url_for(repo_name, branch, rel_s)
         elif (sn in ("sig", "sign.bin") or sn.endswith("_sign.bin")) and not sig_url:
@@ -468,7 +460,13 @@ def qc_priority_score(rec: dict[str, Any]) -> int:
     return score
 
 
-def scan_qcom_repo_dir(root: Path, repo_name: str, branch: str, include_xiaomi_sigs: bool = True) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+def scan_qcom_repo_dir(
+    root: Path,
+    repo_name: str,
+    branch: str,
+    include_xiaomi_sigs: bool = True,
+    encrypted: bool = False,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     loaders: list[dict[str, Any]] = []
     sigs: list[dict[str, Any]] = []
     if not root.is_dir():
@@ -482,18 +480,19 @@ def scan_qcom_repo_dir(root: Path, repo_name: str, branch: str, include_xiaomi_s
             dirs[:] = []
             continue
 
-        # Capture Xiaomi SIG files separately
         if include_xiaomi_sigs and "xiaomi/sig" in rel_dir_low:
             for n in sorted(names):
                 p = cur_dir / n
                 if not p.is_file() or p.name.startswith("."):
                     continue
                 rel = p.relative_to(root).as_posix()
+                remote_rel = rel + ".enc" if (encrypted and not rel.endswith(".enc")) else rel
                 sigs.append({
                     "name": p.name,
-                    "path": rel,
+                    "path": remote_rel,
                     "repo": repo_name,
-                    "url": url_for(repo_name, branch, rel),
+                    "url": url_for(repo_name, branch, remote_rel),
+                    "encrypted": encrypted,
                     "size": p.stat().st_size,
                     "sha256": sha256_file(p),
                 })
@@ -511,16 +510,14 @@ def scan_qcom_repo_dir(root: Path, repo_name: str, branch: str, include_xiaomi_s
                 continue
 
             ext = p.suffix.lower()
-            if ext in ARCHIVE_EXTS:
+            if ext in ARCHIVE_EXTS or ext == ".log":
                 continue
-            # Ignore NUT non-QCOM folders
             if repo_name == "ZarNiTho/NUT" and (
-                low.startswith(("da/", "preloader/", "payloads/", "targets/", "spd/", "tempblu/"))
+                low.startswith(("da/", "preloader/", "payloads/", "targets/", "spd/", "tempblu/", "scripts/"))
                 or "preloader" in n.lower()
             ):
                 continue
 
-            # Skip standalone VIP digest/sig files from loader list (paired below)
             fn_low = n.lower()
             if "digest" in fn_low or fn_low in ("sig", "sign.bin") or fn_low.endswith("_sign.bin"):
                 continue
@@ -534,7 +531,7 @@ def scan_qcom_repo_dir(root: Path, repo_name: str, branch: str, include_xiaomi_s
             if is_mtk_binary_header(head) or is_plain_ascii(head):
                 continue
 
-            is_elf_or_mbn = head[:4] == b"\x7fELF" or ext in QC_BINARY_EXTS
+            is_elf_or_mbn = head[:4] == b"\x7fELF" or ext in QC_BINARY_EXTS or (encrypted and ext == "")
             if not is_elf_or_mbn:
                 continue
 
@@ -568,16 +565,19 @@ def scan_qcom_repo_dir(root: Path, repo_name: str, branch: str, include_xiaomi_s
 
             auth_mode = infer_qc_auth_mode(rel)
             digest_url, sig_url = ("", "")
-            if auth_mode == "oppo_vip" or "firehose_files/" in low:
-                digest_url, sig_url = find_vip_companions(cur_dir, root, repo_name, branch)
+            if auth_mode == "oppo_vip" or "firehose_files/" in low or encrypted:
+                digest_url, sig_url = find_vip_companions(cur_dir, root, repo_name, branch, encrypted=encrypted)
                 if digest_url or sig_url:
                     auth_mode = "oppo_vip"
+
+            remote_rel = rel + ".enc" if (encrypted and not rel.endswith(".enc")) else rel
 
             loaders.append({
                 "name": n,
                 "repo": repo_name,
-                "path": rel,
-                "url": url_for(repo_name, branch, rel),
+                "path": remote_rel,
+                "url": url_for(repo_name, branch, remote_rel),
+                "encrypted": encrypted,
                 "size": size,
                 "sha256": sha256_file(p),
                 "format": parsed.get("format", "ELF" if ext in (".elf", ".melf") else "BIN"),
@@ -685,7 +685,9 @@ def infer_spd_soc_id(text: str) -> str:
     return "UMS9230"
 
 
-def build_spd_manifest(nut_root: Path, repo_name: str, branch: str) -> dict[str, Any]:
+def build_spd_manifest(
+    nut_root: Path, out_root: Path, repo_name: str, branch: str, encrypted: bool = True
+) -> dict[str, Any]:
     spd_root = nut_root / "Spd"
     entries: list[dict[str, Any]] = []
     if not spd_root.is_dir():
@@ -700,8 +702,12 @@ def build_spd_manifest(nut_root: Path, repo_name: str, branch: str) -> dict[str,
         if not fdl1 or not fdl2:
             continue
 
-        xml_file = next((cur / n for n in sorted(names) if n.lower().endswith(".xml")), None)
         rel_dir = cur.relative_to(spd_root).as_posix()
+        # XML file remains unencrypted in out_root (or nut_root)
+        xml_file = next((cur / n for n in sorted(names) if n.lower().endswith(".xml")), None)
+        if not xml_file and (out_root / "Spd" / rel_dir).is_dir():
+            xml_file = next(((out_root / "Spd" / rel_dir) / n for n in sorted(os.listdir(out_root / "Spd" / rel_dir)) if n.lower().endswith(".xml")), None)
+
         parts = rel_dir.split("/")
         brand = "Generic" if parts[0].lower().startswith("auto") else parts[0].title()
         model_label = parts[-1]
@@ -709,17 +715,21 @@ def build_spd_manifest(nut_root: Path, repo_name: str, branch: str) -> dict[str,
         prof = SPD_CHIP_PROFILES.get(soc_id, SPD_CHIP_PROFILES["UMS9230"])
         xml_f1, xml_f2 = parse_spd_xml_addrs(xml_file)
 
+        f1_rel = fdl1.relative_to(nut_root).as_posix() + (".enc" if encrypted else "")
+        f2_rel = fdl2.relative_to(nut_root).as_posix() + (".enc" if encrypted else "")
+
         entries.append({
             "id": compact(rel_dir)[:48] or f"spd_{len(entries)}",
             "brand": brand,
             "model": model_label,
             "socId": soc_id,
-            "fdl1Path": fdl1.relative_to(nut_root).as_posix(),
-            "fdl1Url": url_for(repo_name, branch, fdl1.relative_to(nut_root).as_posix()),
+            "encrypted": encrypted,
+            "fdl1Path": f1_rel,
+            "fdl1Url": url_for(repo_name, branch, f1_rel),
             "fdl1Sha256": sha256_file(fdl1),
             "fdl1Addr": xml_f1 or prof["fdl1"],
-            "fdl2Path": fdl2.relative_to(nut_root).as_posix(),
-            "fdl2Url": url_for(repo_name, branch, fdl2.relative_to(nut_root).as_posix()),
+            "fdl2Path": f2_rel,
+            "fdl2Url": url_for(repo_name, branch, f2_rel),
             "fdl2Sha256": sha256_file(fdl2),
             "fdl2Addr": xml_f2 or prof["fdl2"],
             "execAddr": prof["exec"],
@@ -733,30 +743,37 @@ def build_spd_manifest(nut_root: Path, repo_name: str, branch: str) -> dict[str,
     }
 
 
-def scan_nut_non_qc(nut_root: Path, repo_name: str, branch: str) -> tuple[dict[str, list[dict[str, Any]]], list[dict[str, Any]]]:
+def scan_nut_non_qc(
+    nut_root: Path, out_root: Path, repo_name: str, branch: str, encrypted: bool = True
+) -> tuple[dict[str, list[dict[str, Any]]], list[dict[str, Any]]]:
     mtk: dict[str, list[dict[str, Any]]] = {"da": [], "loader_payloads": [], "preloader": [], "targets": []}
     tempblu: list[dict[str, Any]] = []
 
     for sub, cat_key in (("Da", "da"), ("payloads", "loader_payloads"), ("Preloader", "preloader"), ("targets", "targets")):
-        folder = nut_root / sub
+        # .h targets stay in out_root unencrypted; binaries are in nut_root (decrypted)
+        folder = (out_root / sub) if cat_key == "targets" else (nut_root / sub)
+        base_for_rel = out_root if cat_key == "targets" else nut_root
         if not folder.is_dir():
             continue
         for p in sorted(folder.rglob("*")):
             if not p.is_file() or p.name.startswith("."):
                 continue
-            rel = p.relative_to(nut_root).as_posix()
+            rel = p.relative_to(base_for_rel).as_posix()
             ext = p.suffix.lower()
             if cat_key == "targets" and ext != ".h":
                 continue
             if cat_key != "targets" and ext not in (".bin", ".img", ".patched"):
                 continue
+            is_enc = encrypted and (cat_key != "targets")
+            remote_rel = rel + ".enc" if is_enc else rel
             chip = MTK_CHIP_RE.search(p.name)
             hw_m = re.match(r"^([0-9a-fA-F]{4})_", p.name)
             models, _ = extract_models_and_bit(rel, "mtk")
             mtk[cat_key].append({
                 "name": p.name,
-                "path": rel,
-                "url": url_for(repo_name, branch, rel),
+                "path": remote_rel,
+                "url": url_for(repo_name, branch, remote_rel),
+                "encrypted": is_enc,
                 "size": p.stat().st_size,
                 "sha256": sha256_file(p),
                 "chipset": chip.group(0).upper() if chip else "",
@@ -774,25 +791,28 @@ def scan_nut_non_qc(nut_root: Path, repo_name: str, branch: str) -> tuple[dict[s
             abl = files.get("abl.elf") or files.get("abl.img")
             xbl = files.get("xbl.elf") or files.get("xbl.img")
             if abl or xbl:
+                abl_rel = (abl.relative_to(nut_root).as_posix() + (".enc" if encrypted else "")) if abl else ""
+                xbl_rel = (xbl.relative_to(nut_root).as_posix() + (".enc" if encrypted else "")) if xbl else ""
                 tempblu.append({
                     "model": model_dir.name,
-                    "abl_path": abl.relative_to(nut_root).as_posix() if abl else "",
-                    "abl_url": url_for(repo_name, branch, abl.relative_to(nut_root).as_posix()) if abl else "",
+                    "encrypted": encrypted,
+                    "abl_path": abl_rel,
+                    "abl_url": url_for(repo_name, branch, abl_rel) if abl else "",
                     "abl_sha256": sha256_file(abl) if abl else "",
-                    "xbl_path": xbl.relative_to(nut_root).as_posix() if xbl else "",
-                    "xbl_url": url_for(repo_name, branch, xbl.relative_to(nut_root).as_posix()) if xbl else "",
+                    "xbl_path": xbl_rel,
+                    "xbl_url": url_for(repo_name, branch, xbl_rel) if xbl else "",
                     "xbl_sha256": sha256_file(xbl) if xbl else "",
                 })
     return mtk, tempblu
 
 
 def evaluate_catalog(
-    nut_root: Path,
+    out_root: Path,
     qc_loaders: list[dict[str, Any]],
     mtk: dict[str, list[dict[str, Any]]],
     spd_manifest: dict[str, Any],
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    cat_path = next((nut_root / c for c in CATALOG_CANDIDATES if (nut_root / c).is_file()), None)
+    cat_path = next((out_root / c for c in CATALOG_CANDIDATES if (out_root / c).is_file()), None)
     if not cat_path:
         return [], {"catalog_models": 0, "matched": 0}
 
@@ -869,7 +889,18 @@ def evaluate_catalog(
             candidates.sort(key=lambda x: -x[0])
             if candidates:
                 score = min(100, candidates[0][0])
-                best_files = [{"id": c["id"], "path": c["path"], "repo": c["repo"], "url": c["url"], "auth_mode": c["auth_mode"], "score": sc} for sc, c in candidates[:8]]
+                best_files = [
+                    {
+                        "id": c["id"],
+                        "path": c["path"],
+                        "repo": c["repo"],
+                        "url": c["url"],
+                        "encrypted": c.get("encrypted", False),
+                        "auth_mode": c["auth_mode"],
+                        "score": sc,
+                    }
+                    for sc, c in candidates[:8]
+                ]
 
         elif eng == "mtk":
             mt_m = MTK_CHIP_RE.search(f"{chip_code} {chip_label}")
@@ -883,20 +914,19 @@ def evaluate_catalog(
             pl_hits.sort(key=lambda x: -x[0])
             if pl_hits:
                 score = pl_hits[0][0]
-                best_files = [{"path": x["path"], "url": x["url"], "role": "preloader", "score": sc} for sc, x in pl_hits[:5]]
+                best_files = [{"path": x["path"], "url": x["url"], "encrypted": x.get("encrypted", False), "role": "preloader", "score": sc} for sc, x in pl_hits[:5]]
             elif soc_base:
-                # Payload + Generic DA always available for supported MT67xx/MT68xx
                 pay = [p for p in mtk["loader_payloads"] if soc_base in p["name"].upper()]
                 if pay:
                     score = 65
-                    best_files = [{"path": pay[0]["path"], "url": pay[0]["url"], "role": "payload", "score": 65}]
+                    best_files = [{"path": pay[0]["path"], "url": pay[0]["url"], "encrypted": pay[0].get("encrypted", False), "role": "payload", "score": 65}]
 
         elif eng == "spd":
             soc_id = infer_spd_soc_id(f"{chip_code} {chip_label} {m.get('loader_hint', '')}")
             hits = spd_by_soc.get(soc_id, [])
             if hits:
                 score = 80 if any(compact(brand_raw) in compact(h["brand"] + " " + h["model"]) for h in hits) else 65
-                best_files = [{"id": h["id"], "fdl1": h["fdl1Path"], "fdl2": h["fdl2Path"], "socId": h["socId"], "score": score} for h in hits[:4]]
+                best_files = [{"id": h["id"], "fdl1": h["fdl1Path"], "fdl2": h["fdl2Path"], "encrypted": h.get("encrypted", False), "socId": h["socId"], "score": score} for h in hits[:4]]
 
         if best_files:
             tier = "match" if score >= 75 else "need_test"
@@ -924,45 +954,63 @@ def evaluate_catalog(
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--nut-dir", default=".", help="Path to ZarNiTho/NUT checkout")
+    ap.add_argument("--nut-dir", default=".", help="Path to decrypted ZarNiTho/NUT temp checkout")
+    ap.add_argument("--out-dir", default=".", help="Path to write output manifests (real NUT repo)")
     ap.add_argument("--qcom-dir", default="", help="Path to ZarNiTho/Qualcomm_Loaders checkout")
+    ap.add_argument("--enc-qcom-dir", default="", help="Path to decrypted singutarafi1/QC temp folder")
     ap.add_argument("--nut-repo", default=os.environ.get("GITHUB_REPOSITORY", "ZarNiTho/NUT"))
     ap.add_argument("--qcom-repo", default="ZarNiTho/Qualcomm_Loaders")
+    ap.add_argument("--enc-qcom-repo", default="singutarafi1/QC")
     ap.add_argument("--branch", default=os.environ.get("GITHUB_REF_NAME", "main"))
+    ap.add_argument("--encrypt-nut", action="store_true", help="Mark NUT binaries as .enc encrypted")
     args = ap.parse_args()
 
     nut_root = Path(args.nut_dir).resolve()
+    out_root = Path(args.out_dir).resolve()
     qcom_root = Path(args.qcom_dir).resolve() if args.qcom_dir else None
+    enc_qcom_root = Path(args.enc_qcom_dir).resolve() if args.enc_qcom_dir else None
 
-    nut_qc, _ = scan_qcom_repo_dir(nut_root, args.nut_repo, args.branch, include_xiaomi_sigs=False)
+    nut_qc, nut_sigs = scan_qcom_repo_dir(nut_root, args.nut_repo, args.branch, include_xiaomi_sigs=True, encrypted=args.encrypt_nut)
     qcom_qc, xiaomi_sigs = (
-        scan_qcom_repo_dir(qcom_root, args.qcom_repo, "main", include_xiaomi_sigs=True)
+        scan_qcom_repo_dir(qcom_root, args.qcom_repo, "main", include_xiaomi_sigs=True, encrypted=False)
         if qcom_root and qcom_root.is_dir()
         else ([], [])
     )
+    enc_qc, enc_sigs = (
+        scan_qcom_repo_dir(enc_qcom_root, args.enc_qcom_repo, "main", include_xiaomi_sigs=True, encrypted=True)
+        if enc_qcom_root and enc_qcom_root.is_dir()
+        else ([], [])
+    )
 
-    deduped_qc = deduplicate_qc_loaders(nut_qc + qcom_qc)
-    spd_manifest = build_spd_manifest(nut_root, args.nut_repo, args.branch)
-    mtk_data, tempblu_data = scan_nut_non_qc(nut_root, args.nut_repo, args.branch)
-    matched_models, match_stats = evaluate_catalog(nut_root, deduped_qc, mtk_data, spd_manifest)
+    deduped_qc = deduplicate_qc_loaders(nut_qc + qcom_qc + enc_qc)
+    all_sigs = nut_sigs + xiaomi_sigs + enc_sigs
+    spd_manifest = build_spd_manifest(nut_root, out_root, args.nut_repo, args.branch, encrypted=args.encrypt_nut)
+    mtk_data, tempblu_data = scan_nut_non_qc(nut_root, out_root, args.nut_repo, args.branch, encrypted=args.encrypt_nut)
+    matched_models, match_stats = evaluate_catalog(out_root, deduped_qc, mtk_data, spd_manifest)
+
+    repos_used = [args.nut_repo]
+    if qcom_qc:
+        repos_used.append(args.qcom_repo)
+    if enc_qc:
+        repos_used.append(args.enc_qcom_repo)
 
     final_qc = {
         "schema_version": 1,
         "generated_at": NOW,
-        "repos": [args.nut_repo] + ([args.qcom_repo] if qcom_qc else []),
+        "repos": repos_used,
         "stats": {
             "raw_nut_qc": len(nut_qc),
             "raw_qcom_repo": len(qcom_qc),
+            "raw_enc_qc_repo": len(enc_qc),
             "deduped_qc_loaders": len(deduped_qc),
-            "xiaomi_sigs": len(xiaomi_sigs),
+            "xiaomi_sigs": len(all_sigs),
             "by_auth_mode": dict(Counter(l["auth_mode"] for l in deduped_qc)),
             "by_brand": dict(Counter(l["brand"] for l in deduped_qc).most_common(25)),
         },
-        "xiaomi_sigs": xiaomi_sigs,
+        "xiaomi_sigs": all_sigs,
         "loaders": deduped_qc,
     }
 
-    # App-compatible main.json (supports both model_map.json nested dict & v3 metadata)
     qc_by_brand_nested: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for l in deduped_qc:
         qc_by_brand_nested[l["brand"]].append({
@@ -971,6 +1019,7 @@ def main() -> int:
             "path": l["path"],
             "url": l["url"],
             "repo": l["repo"],
+            "encrypted": l.get("encrypted", False),
             "brand": l["brand"],
             "model": ", ".join(l["models"][:3]) if l["models"] else l["name"],
             "chipset": l["soc"],
@@ -1005,7 +1054,7 @@ def main() -> int:
         "qualcomm": {"loaders": dict(sorted(qc_by_brand_nested.items()))},
         "spd": spd_manifest["loaders"],
         "tempblu": tempblu_data,
-        "xiaomi_sigs": xiaomi_sigs,
+        "xiaomi_sigs": all_sigs,
     }
 
     appcatlog = {
@@ -1016,24 +1065,25 @@ def main() -> int:
     }
 
     report_lines = [
-        "DUAL-REPO UNIFIED BUILD REPORT",
+        "TRI-REPO ENCRYPTED UNIFIED BUILD REPORT",
         "=" * 64,
         f"Generated UTC: {NOW}",
-        f"Raw NUT QC binaries: {len(nut_qc)}",
-        f"Raw Qualcomm_Loaders binaries: {len(qcom_qc)}",
+        f"Raw NUT QC binaries (encrypted): {len(nut_qc)}",
+        f"Raw Qualcomm_Loaders binaries (raw): {len(qcom_qc)}",
+        f"Raw singutarafi1/QC binaries (encrypted): {len(enc_qc)}",
         f"Deduplicated Final QC loaders: {len(deduped_qc)}",
         f"Auth breakdown: {final_qc['stats']['by_auth_mode']}",
         f"MTK -> DA={len(mtk_data['da'])}, Payloads={len(mtk_data['loader_payloads'])}, Preloaders={len(mtk_data['preloader'])}, Targets={len(mtk_data['targets'])}",
         f"SPD FDL bundles: {len(spd_manifest['loaders'])}",
-        f"Xiaomi tempblu bundles: {len(tempblu_data)}, SIG files: {len(xiaomi_sigs)}",
+        f"Xiaomi tempblu bundles: {len(tempblu_data)}, SIG files: {len(all_sigs)}",
         f"Catalog eval: total={match_stats.get('catalog_models', 0)}, matched={match_stats.get('matched_models', 0)} (match={match_stats.get('match', 0)}, need_test={match_stats.get('need_test', 0)})",
     ]
 
-    (nut_root / "final_qc.json").write_text(json.dumps(final_qc, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
-    (nut_root / "spd_manifest.json").write_text(json.dumps(spd_manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    (nut_root / "main.json").write_text(json.dumps(main_json, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    (nut_root / "appcatlog.json").write_text(json.dumps(appcatlog, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    (nut_root / "report.txt").write_text("\n".join(report_lines) + "\n", encoding="utf-8")
+    (out_root / "final_qc.json").write_text(json.dumps(final_qc, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+    (out_root / "spd_manifest.json").write_text(json.dumps(spd_manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    (out_root / "main.json").write_text(json.dumps(main_json, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    (out_root / "appcatlog.json").write_text(json.dumps(appcatlog, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    (out_root / "report.txt").write_text("\n".join(report_lines) + "\n", encoding="utf-8")
 
     print("\n".join(report_lines))
     return 0
