@@ -1,6 +1,6 @@
 DUAL-REPO ENCRYPTED UNIFIED BUILD REPORT
 ================================================================
-Generated UTC: 2026-11-29T05:39:43Z
+Generated UTC: 2026-11-29T05:46:27Z
 Raw NUT QC binaries (encrypted): 869
 Raw singutarafi1/QC binaries (encrypted): 918
 Deduplicated Final QC loaders: 1227 (UI Visible=495, Auto-Detect Only=732)
