@@ -1,14 +1,14 @@
 DUAL-REPO ENCRYPTED UNIFIED BUILD REPORT
 ================================================================
-Generated UTC: 2026-11-29T07:09:18Z
-Raw NUT QC binaries (encrypted): 924
+Generated UTC: 2026-11-29T07:13:09Z
+Raw NUT QC binaries (encrypted): 937
 Raw singutarafi1/QC binaries (encrypted): 918
-Deduplicated Final QC loaders: 1272 (UI Visible=509, Auto-Detect Only=763)
-Auth breakdown: {'standard': 1131, 'edl_auth': 11, 'oppo_vip': 13, 'xiaomi_sig': 69, 'no_auth': 48}
+Deduplicated Final QC loaders: 1279 (UI Visible=516, Auto-Detect Only=763)
+Auth breakdown: {'standard': 1138, 'edl_auth': 11, 'oppo_vip': 13, 'xiaomi_sig': 69, 'no_auth': 48}
 MTK -> DA=6, Payloads=8, Preloaders=484, Targets=0
 SPD FDL bundles: 110
 Xiaomi tempblu bundles: 0, SIG files: 0
 Catalog eval: total=0, matched=0 (match=0, need_test=0)
 
 --- Clean & Enrich ---
-[enrich] final_qc: 1272 -> 1223 valid | PK_HASH: 1008/1223 (82.4%) | SoC: 796/1223 (65.1%) | {'kept': 1223, 'dropped_corrupt_or_encrypted': 49}
+[enrich] final_qc: 1279 -> 1223 valid | PK_HASH: 1008/1223 (82.4%) | SoC: 796/1223 (65.1%) | {'kept': 1223, 'dropped_corrupt_or_encrypted': 56}
