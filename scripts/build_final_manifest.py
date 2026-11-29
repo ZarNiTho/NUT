@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """
-Tri-Repo Unified Manifest & Catalog Builder (Encrypted NUT + Encrypted QC + Raw Qualcomm_Loaders).
+Dual-Repo Unified Manifest & Catalog Builder (Encrypted NUT + Encrypted QC).
+- Prioritizes singutarafi1/QC brand & model names for UI display (ui_visible: true).
+- Keeps ZarNiTho/NUT (bkerler/Loaders) hex-named loaders hidden from UI list (ui_visible: false)
+  while keeping 100% of them active for EDL 9008 Auto-Detect (HWID / PK_HASH matching).
 """
 
 from __future__ import annotations
@@ -135,8 +138,10 @@ BRAND_ALIASES: dict[str, list[str]] = {
     "asus": ["asus", "asus_wingtech", "zenfone", "rog"],
     "samsung": ["samsung"],
     "vivo": ["vivo", "iqoo"],
+    "iqoo": ["iqoo", "vivo"],
     "zte": ["zte", "nubia"],
     "huawei": ["huawei", "honor"],
+    "honor": ["honor", "huawei"],
     "tecno": ["tecno", "transsion"],
     "infinix": ["infinix", "transsion"],
     "itel": ["itel", "transsion"],
@@ -299,19 +304,11 @@ def infer_soc_from_text(text: str) -> str:
     return ""
 
 
-def extract_models_and_bit(rel: str, brand: str) -> tuple[list[str], str]:
+def extract_models_and_bit(rel: str, brand: str, is_qc_catalog: bool = False) -> tuple[list[str], str]:
     models: list[str] = []
     bit = ""
     fn = rel.rsplit("/", 1)[-1]
     stem = fn.rsplit(".", 1)[0] if "." in fn else fn
-
-    for m in re.findall(r"[\[\(]([^\]\)]{2,36})[\]\)]", rel):
-        cleaned = m.strip()
-        if cleaned and not cleaned.lower().endswith("nm"):
-            models.append(cleaned)
-
-    for m in MODEL_CODE_RE.findall(rel):
-        models.append(m.upper())
 
     bm = BIT_RE.search(fn)
     if bm:
@@ -319,23 +316,45 @@ def extract_models_and_bit(rel: str, brand: str) -> tuple[list[str], str]:
         if bval:
             bit = f"BIT{bval}"
 
-    low = rel.lower()
-    if any(k in low for k in ("bl/", "xiaomi/", "mi/", "redmi", "poco/", "mix/", "pad/", "oppo/", "vivo/", "iqoo/", "realme/", "oneplus/", "honor/", "huawei/", "motorola/", "lenovo/", "nothing/")):
-        clean_stem = re.sub(r"\(\d+(?:st|nd|rd|th)\s+firehose\)", "", stem, flags=re.I).strip()
-        if clean_stem and not QC_FILENAME_RE.match(clean_stem):
-            models.append(clean_stem)
+    # singutarafi1/QC Repo က Model နာမည်တွေကို ဦးစားပေး သန့်ရှင်းပြီး အရင်ထည့်မယ်
+    if is_qc_catalog:
+        clean_qc = re.sub(r"\s*-\s*LOADER\s*\d+\s*-\s*BIT\s*[0-9A-F#]+", "", stem, flags=re.I).strip()
+        clean_qc = re.sub(r"\(\d+(?:st|nd|rd|th)\s+firehose\)", "", clean_qc, flags=re.I).strip()
+        if clean_qc:
+            models.append(clean_qc)
 
-    tail_m = re.search(r"_fhprg_(?:peek_)?([a-z0-9_]+)$", stem, re.I)
-    if tail_m:
-        tail = tail_m.group(1)
-        if tail.lower() not in ("peek", "edlauth", "noauth", "2", "ddr"):
-            models.append(tail)
+    for m in re.findall(r"[\[\(]([^\]\)]{2,36})[\]\)]", rel):
+        cleaned = m.strip()
+        if cleaned and not cleaned.lower().endswith("nm") and not re.match(r"^\d+(?:st|nd|rd|th)\s+firehose$", cleaned, re.I):
+            models.append(cleaned)
+
+    for m in MODEL_CODE_RE.findall(rel):
+        models.append(m.upper())
+
+    if not is_qc_catalog:
+        low = rel.lower()
+        if any(k in low for k in ("bl/", "xiaomi/", "mi/", "redmi", "poco/", "mix/", "pad/")):
+            clean_stem = re.sub(r"\(\d+(?:st|nd|rd|th)\s+firehose\)", "", stem, flags=re.I).strip()
+            if clean_stem and not QC_FILENAME_RE.match(clean_stem):
+                models.append(clean_stem)
+
+        tail_m = re.search(r"_fhprg_(?:peek_)?([a-z0-9_]+)$", stem, re.I)
+        if tail_m:
+            tail = tail_m.group(1)
+            if tail.lower() not in ("peek", "edlauth", "noauth", "2", "ddr"):
+                models.append(tail)
 
     return unique_list(models), bit
 
 
-def infer_qc_brand(rel: str, oem_id: str = "") -> str:
+def infer_qc_brand(rel: str, oem_id: str = "", is_qc_catalog: bool = False) -> str:
     parts = [p.lower() for p in rel.split("/")]
+    # singutarafi1/QC Repo မှာ Top Folder နာမည် (Xiaomi, Samsung, Oppo, Vivo, Iqoo, Honor, Huawei, Realme, Oneplus...) အတိအကျ ရှိပြီးသား
+    if is_qc_catalog and len(parts) >= 2:
+        top = parts[0]
+        if top in ("honor", "huawei", "iqoo", "vivo", "oppo", "realme", "oneplus", "xiaomi", "samsung", "motorola", "lenovo", "lg", "meizu", "infinix", "nothing", "nexus", "zte"):
+            return top
+
     joined = "/".join(parts)
     if "samsung" in joined or re.search(r"\bsm-[a-z]\d{3}", joined) or re.search(r"/(?:a|s|g|n|f|m)\d{3}[a-z]", joined):
         return "samsung"
@@ -347,7 +366,9 @@ def infer_qc_brand(rel: str, oem_id: str = "") -> str:
         return "realme"
     if "oneplus" in joined or "_op" in joined:
         return "oneplus"
-    if "vivo" in joined or "iqoo" in joined or "pd2" in joined:
+    if "iqoo" in joined:
+        return "iqoo"
+    if "vivo" in joined or "pd2" in joined:
         return "vivo"
     if "lenovo_motorola" in joined or "moto" in joined or "lenovo" in joined:
         return "lenovo_motorola"
@@ -357,7 +378,9 @@ def infer_qc_brand(rel: str, oem_id: str = "") -> str:
         return "asus_wingtech"
     if "zte" in joined:
         return "zte"
-    if "huawei" in joined or "honor" in joined:
+    if "honor" in joined:
+        return "honor"
+    if "huawei" in joined:
         return "huawei"
     if "lg/" in joined:
         return "lg"
@@ -438,6 +461,10 @@ def find_vip_companions(
 
 
 def qc_priority_score(rec: dict[str, Any]) -> int:
+    # singutarafi1/QC Repo ကို အမြင့်ဆုံး ဦးစားပေးမယ် (Brand + Model နာမည် အစုံပါလို့)
+    if rec.get("repo") == "singutarafi1/QC":
+        return 1000 + len(rec.get("models", [])) * 10
+
     rel = rec["path"].lower()
     score = 0
     if rec.get("auth_mode") == "no_auth":
@@ -450,8 +477,6 @@ def qc_priority_score(rec: dict[str, Any]) -> int:
         score += 30
     elif rel.startswith("loaders/"):
         score += 20
-    elif rel.startswith(("loaders-main/", "programmers-master/", "collection_")):
-        score += 5
     score += min(20, len(rec.get("models", [])) * 5)
     if rec.get("bit"):
         score += 10
@@ -471,6 +496,8 @@ def scan_qcom_repo_dir(
     sigs: list[dict[str, Any]] = []
     if not root.is_dir():
         return loaders, sigs
+
+    is_qc_catalog = (repo_name == "singutarafi1/QC")
 
     for walk_root, dirs, names in os.walk(root):
         dirs[:] = sorted(d for d in dirs if d.lower() not in SKIP_DIRS and not d.startswith("."))
@@ -555,8 +582,8 @@ def scan_qcom_repo_dir(
             elif parsed.get("hwid_full"):
                 hwid_full = parsed["hwid_full"]
 
-            brand = infer_qc_brand(rel, oem_id)
-            models, bit = extract_models_and_bit(rel, brand)
+            brand = infer_qc_brand(rel, oem_id, is_qc_catalog=is_qc_catalog)
+            models, bit = extract_models_and_bit(rel, brand, is_qc_catalog=is_qc_catalog)
             soc = infer_soc_from_text(rel)
             if not soc and msm_hwid:
                 soc = HWID8_TO_SOC.get(msm_hwid.removeprefix("0x").upper(), "")
@@ -572,12 +599,18 @@ def scan_qcom_repo_dir(
 
             remote_rel = rel + ".enc" if (encrypted and not rel.endswith(".enc")) else rel
 
+            # UI မှာ ပြ/မပြ ဆုံးဖြတ်မယ်:
+            # singutarafi1/QC က ဖိုင်တွေကို ပြမယ်၊ NUT (bkerler) က Hex နာမည်ဖိုင်တွေကို Auto-Detect အတွက်ပဲ ဖျောက်ထားမယ်
+            is_hex_named = bool(qname)
+            ui_visible = True if is_qc_catalog else (bool(models) and not is_hex_named and brand != "generic")
+
             loaders.append({
                 "name": n,
                 "repo": repo_name,
                 "path": remote_rel,
                 "url": url_for(repo_name, branch, remote_rel),
                 "encrypted": encrypted,
+                "ui_visible": ui_visible,
                 "size": size,
                 "sha256": sha256_file(p),
                 "format": parsed.get("format", "ELF" if ext in (".elf", ".melf") else "BIN"),
@@ -605,7 +638,8 @@ def deduplicate_qc_loaders(raw_loaders: list[dict[str, Any]]) -> list[dict[str, 
 
     deduped: list[dict[str, Any]] = []
     for sha, group in by_sha.items():
-        group.sort(key=lambda r: (-qc_priority_score(r), r["repo"] != "ZarNiTho/NUT", len(r["path"])))
+        # singutarafi1/QC ကို ထိပ်ဆုံးထားပြီး စီမယ်
+        group.sort(key=lambda r: (-qc_priority_score(r), len(r["path"])))
         primary = dict(group[0])
         merged_models: list[str] = []
         merged_hwids: list[str] = []
@@ -623,7 +657,11 @@ def deduplicate_qc_loaders(raw_loaders: list[dict[str, Any]]) -> list[dict[str, 
                 primary["digest_url"] = g["digest_url"]
             if not primary.get("sig_url") and g.get("sig_url"):
                 primary["sig_url"] = g["sig_url"]
+            if g.get("ui_visible"):
+                primary["ui_visible"] = True
         primary["models"] = unique_list(merged_models)
+        if not primary["models"] or primary.get("brand") == "generic":
+            primary["ui_visible"] = False
         if (not primary.get("msm_hwid") or primary["msm_hwid"] == "0x00000000") and merged_hwids:
             primary["msm_hwid"] = merged_hwids[0]
         primary["id"] = f"qc_{sha[:12]}"
@@ -703,7 +741,6 @@ def build_spd_manifest(
             continue
 
         rel_dir = cur.relative_to(spd_root).as_posix()
-        # XML file remains unencrypted in out_root (or nut_root)
         xml_file = next((cur / n for n in sorted(names) if n.lower().endswith(".xml")), None)
         if not xml_file and (out_root / "Spd" / rel_dir).is_dir():
             xml_file = next(((out_root / "Spd" / rel_dir) / n for n in sorted(os.listdir(out_root / "Spd" / rel_dir)) if n.lower().endswith(".xml")), None)
@@ -750,7 +787,6 @@ def scan_nut_non_qc(
     tempblu: list[dict[str, Any]] = []
 
     for sub, cat_key in (("Da", "da"), ("payloads", "loader_payloads"), ("Preloader", "preloader"), ("targets", "targets")):
-        # .h targets stay in out_root unencrypted; binaries are in nut_root (decrypted)
         folder = (out_root / sub) if cat_key == "targets" else (nut_root / sub)
         base_for_rel = out_root if cat_key == "targets" else nut_root
         if not folder.is_dir():
@@ -768,7 +804,7 @@ def scan_nut_non_qc(
             remote_rel = rel + ".enc" if is_enc else rel
             chip = MTK_CHIP_RE.search(p.name)
             hw_m = re.match(r"^([0-9a-fA-F]{4})_", p.name)
-            models, _ = extract_models_and_bit(rel, "mtk")
+            models, _ = extract_models_and_bit(rel, "mtk", is_qc_catalog=False)
             mtk[cat_key].append({
                 "name": p.name,
                 "path": remote_rel,
@@ -884,6 +920,8 @@ def evaluate_catalog(
                     sc += 40
                 if c["brand"] in aliases:
                     sc += 15
+                if c.get("repo") == "singutarafi1/QC":
+                    sc += 10
                 if sc >= 45:
                     candidates.append((sc, c))
             candidates.sort(key=lambda x: -x[0])
@@ -956,7 +994,7 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--nut-dir", default=".", help="Path to decrypted ZarNiTho/NUT temp checkout")
     ap.add_argument("--out-dir", default=".", help="Path to write output manifests (real NUT repo)")
-    ap.add_argument("--qcom-dir", default="", help="Path to ZarNiTho/Qualcomm_Loaders checkout")
+    ap.add_argument("--qcom-dir", default="", help="Optional external raw Qualcomm_Loaders checkout")
     ap.add_argument("--enc-qcom-dir", default="", help="Path to decrypted singutarafi1/QC temp folder")
     ap.add_argument("--nut-repo", default=os.environ.get("GITHUB_REPOSITORY", "ZarNiTho/NUT"))
     ap.add_argument("--qcom-repo", default="ZarNiTho/Qualcomm_Loaders")
@@ -983,6 +1021,9 @@ def main() -> int:
     )
 
     deduped_qc = deduplicate_qc_loaders(nut_qc + qcom_qc + enc_qc)
+    ui_visible_count = sum(1 for x in deduped_qc if x.get("ui_visible"))
+    auto_only_count = len(deduped_qc) - ui_visible_count
+
     all_sigs = nut_sigs + xiaomi_sigs + enc_sigs
     spd_manifest = build_spd_manifest(nut_root, out_root, args.nut_repo, args.branch, encrypted=args.encrypt_nut)
     mtk_data, tempblu_data = scan_nut_non_qc(nut_root, out_root, args.nut_repo, args.branch, encrypted=args.encrypt_nut)
@@ -1003,6 +1044,8 @@ def main() -> int:
             "raw_qcom_repo": len(qcom_qc),
             "raw_enc_qc_repo": len(enc_qc),
             "deduped_qc_loaders": len(deduped_qc),
+            "ui_visible_loaders": ui_visible_count,
+            "auto_detect_only_loaders": auto_only_count,
             "xiaomi_sigs": len(all_sigs),
             "by_auth_mode": dict(Counter(l["auth_mode"] for l in deduped_qc)),
             "by_brand": dict(Counter(l["brand"] for l in deduped_qc).most_common(25)),
@@ -1020,6 +1063,7 @@ def main() -> int:
             "url": l["url"],
             "repo": l["repo"],
             "encrypted": l.get("encrypted", False),
+            "ui_visible": l.get("ui_visible", False),
             "brand": l["brand"],
             "model": ", ".join(l["models"][:3]) if l["models"] else l["name"],
             "chipset": l["soc"],
@@ -1042,6 +1086,8 @@ def main() -> int:
         "base_url": f"https://raw.githubusercontent.com/{args.nut_repo}/{args.branch}/",
         "stats": {
             "deduped_qc_loaders": len(deduped_qc),
+            "ui_visible_loaders": ui_visible_count,
+            "auto_detect_only_loaders": auto_only_count,
             "mtk_da": len(mtk_data["da"]),
             "mtk_payloads": len(mtk_data["loader_payloads"]),
             "mtk_preloaders": len(mtk_data["preloader"]),
@@ -1065,13 +1111,12 @@ def main() -> int:
     }
 
     report_lines = [
-        "TRI-REPO ENCRYPTED UNIFIED BUILD REPORT",
+        "DUAL-REPO ENCRYPTED UNIFIED BUILD REPORT",
         "=" * 64,
         f"Generated UTC: {NOW}",
         f"Raw NUT QC binaries (encrypted): {len(nut_qc)}",
-        f"Raw Qualcomm_Loaders binaries (raw): {len(qcom_qc)}",
         f"Raw singutarafi1/QC binaries (encrypted): {len(enc_qc)}",
-        f"Deduplicated Final QC loaders: {len(deduped_qc)}",
+        f"Deduplicated Final QC loaders: {len(deduped_qc)} (UI Visible={ui_visible_count}, Auto-Detect Only={auto_only_count})",
         f"Auth breakdown: {final_qc['stats']['by_auth_mode']}",
         f"MTK -> DA={len(mtk_data['da'])}, Payloads={len(mtk_data['loader_payloads'])}, Preloaders={len(mtk_data['preloader'])}, Targets={len(mtk_data['targets'])}",
         f"SPD FDL bundles: {len(spd_manifest['loaders'])}",
