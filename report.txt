@@ -1,15 +1,15 @@
 TRI-REPO ENCRYPTED UNIFIED BUILD REPORT
 ================================================================
-Generated UTC: 2026-11-29T02:46:10Z
+Generated UTC: 2026-11-29T02:47:42Z
 Raw NUT QC binaries (encrypted): 883
 Raw Qualcomm_Loaders binaries (raw): 1882
-Raw singutarafi1/QC binaries (encrypted): 0
-Deduplicated Final QC loaders: 1314
-Auth breakdown: {'standard': 1144, 'edl_auth': 12, 'oppo_vip': 17, 'xiaomi_sig': 77, 'no_auth': 64}
-MTK -> DA=6, Payloads=58, Preloaders=836, Targets=42
+Raw singutarafi1/QC binaries (encrypted): 918
+Deduplicated Final QC loaders: 1462
+Auth breakdown: {'standard': 1290, 'edl_auth': 12, 'oppo_vip': 19, 'xiaomi_sig': 77, 'no_auth': 64}
+MTK -> DA=6, Payloads=8, Preloaders=484, Targets=42
 SPD FDL bundles: 110
-Xiaomi tempblu bundles: 9, SIG files: 28
-Catalog eval: total=1369, matched=1006 (match=841, need_test=165)
+Xiaomi tempblu bundles: 9, SIG files: 0
+Catalog eval: total=1369, matched=862 (match=771, need_test=91)
 
 --- Clean & Enrich ---
-[enrich] final_qc: 1314 -> 1297 valid | PK_HASH: 1003/1297 (77.3%) | SoC: 844/1297 (65.1%) | {'kept': 1297, 'dropped_corrupt_or_encrypted': 1, 'dropped_bad_dir': 16}
+[enrich] final_qc: 1462 -> 1445 valid | PK_HASH: 1096/1445 (75.8%) | SoC: 898/1445 (62.1%) | {'kept': 1445, 'dropped_corrupt_or_encrypted': 1, 'dropped_bad_dir': 16}
