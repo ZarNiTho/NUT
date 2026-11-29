@@ -1,4 +1,4 @@
-name: Dual-Repo Loader Manifest & Catalog Builder
+name: Tri-Repo Encrypted Loader Manifest & Catalog Builder
 
 on:
   push:
@@ -15,7 +15,7 @@ on:
   workflow_dispatch:
     inputs:
       purge_bad_nut_files:
-        description: "Also delete corrupt .7z/encrypted files from ZarNiTho/NUT (e.g. bl/)"
+        description: "Also delete corrupt .7z/bad files from ZarNiTho/NUT (e.g. bl/)"
         type: boolean
         default: false
 
@@ -28,9 +28,9 @@ concurrency:
 
 jobs:
   build-manifests:
-    name: Build & Verify Clean Manifests (NUT + Qualcomm_Loaders)
+    name: Encrypt & Build Unified Manifests (NUT + QC + Qualcomm_Loaders)
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
 
     steps:
       - name: Checkout ZarNiTho/NUT
@@ -39,15 +39,116 @@ jobs:
           fetch-depth: 0
           token: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Clone ZarNiTho/Qualcomm_Loaders Outside NUT Workspace
-        run: |
-          rm -rf "${{ runner.temp }}/qcom_loaders"
-          git clone --depth 1 https://github.com/ZarNiTho/Qualcomm_Loaders.git "${{ runner.temp }}/qcom_loaders"
-
       - name: Setup Python 3.11
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
+
+      - name: Install cryptography
+        run: pip install cryptography
+
+      - name: Clone External Repos (Qualcomm_Loaders & singutarafi1/QC)
+        env:
+          QC_REPO_TOKEN: ${{ secrets.QC_REPO_TOKEN }}
+        run: |
+          rm -rf "${{ runner.temp }}/qcom_loaders" "${{ runner.temp }}/qc_enc_repo" "${{ runner.temp }}/qc_dec_repo" "${{ runner.temp }}/nut_dec_repo"
+          git clone --depth 1 https://github.com/ZarNiTho/Qualcomm_Loaders.git "${{ runner.temp }}/qcom_loaders"
+          git clone --depth 1 "https://x-access-token:${QC_REPO_TOKEN}@github.com/singutarafi1/QC.git" "${{ runner.temp }}/qc_enc_repo"
+
+      - name: Auto-Encrypt Raw Loaders in Both NUT & QC + Decrypt to Temp for Indexing
+        env:
+          MASTER_KEY: ${{ secrets.MASTER_KEY }}
+        run: |
+          python3 - <<'PY'
+          import os, hashlib, subprocess
+          from pathlib import Path
+          from cryptography.hazmat.primitives import padding as sym_padding
+          from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+
+          master_key = os.environ.get("MASTER_KEY", "")
+          if not master_key:
+              raise SystemExit("ERROR: MASTER_KEY secret is missing in NUT repo!")
+
+          AES_KEY = hashlib.sha256(master_key.encode("utf-8")).digest()
+
+          SKIP_DIRS = {".git", ".github", "scripts", ".venv", "venv", "node_modules", "__pycache__"}
+          IGNORE_EXTS = (
+              ".json", ".md", ".txt", ".yml", ".yaml", ".py", ".sh", ".html", ".htm",
+              ".xml", ".csv", ".log", ".h", ".c", ".cpp", ".kt", ".java", ".7z", ".zip", ".rar"
+          )
+          IGNORE_NAMES = ("license", "readme", ".gitignore", ".gitattributes", "device_catalogue.json", "device_catalog.json")
+
+          def encrypt_bytes(raw_data: bytes) -> bytes:
+              iv = os.urandom(16)
+              padder = sym_padding.PKCS7(128).padder()
+              padded = padder.update(raw_data) + padder.finalize()
+              cipher = Cipher(algorithms.AES(AES_KEY), modes.CBC(iv))
+              enc = cipher.encryptor()
+              return iv + enc.update(padded) + enc.finalize()
+
+          def decrypt_bytes(enc_data: bytes) -> bytes:
+              iv, ct = enc_data[:16], enc_data[16:]
+              cipher = Cipher(algorithms.AES(AES_KEY), modes.CBC(iv))
+              dec = cipher.decryptor()
+              padded = dec.update(ct) + dec.finalize()
+              unpadder = sym_padding.PKCS7(128).unpadder()
+              return unpadder.update(padded) + unpadder.finalize()
+
+          def process_repo(enc_root: Path, dec_root: Path, label: str, min_size: int = 1024) -> int:
+              dec_root.mkdir(parents=True, exist_ok=True)
+              newly_enc = 0
+              dec_cnt = 0
+              for walk_root, dirs, files in os.walk(enc_root):
+                  dirs[:] = [d for d in dirs if d.lower() not in SKIP_DIRS and not d.startswith(".")]
+                  for fname in files:
+                      low = fname.lower()
+                      if low.startswith(".") or low in IGNORE_NAMES or low.endswith(IGNORE_EXTS):
+                          continue
+                      fpath = Path(walk_root) / fname
+                      if not fpath.is_file() or fpath.stat().st_size < min_size:
+                          continue
+
+                      rel = fpath.relative_to(enc_root)
+                      if low.endswith(".enc"):
+                          raw_data = decrypt_bytes(fpath.read_bytes())
+                          out_path = dec_root / rel.with_name(fname[:-4])
+                          out_path.parent.mkdir(parents=True, exist_ok=True)
+                          out_path.write_bytes(raw_data)
+                          dec_cnt += 1
+                      else:
+                          raw_data = fpath.read_bytes()
+                          enc_path = fpath.with_name(fname + ".enc")
+                          enc_path.write_bytes(encrypt_bytes(raw_data))
+                          fpath.unlink()
+                          newly_enc += 1
+
+                          out_path = dec_root / rel
+                          out_path.parent.mkdir(parents=True, exist_ok=True)
+                          out_path.write_bytes(raw_data)
+                          dec_cnt += 1
+
+              print(f"[{label}] Newly encrypted: {newly_enc}, Decrypted to temp: {dec_cnt}")
+              return newly_enc
+
+          temp_dir = Path(os.environ["RUNNER_TEMP"])
+          nut_root = Path.cwd()
+          nut_dec = temp_dir / "nut_dec_repo"
+          qc_enc = temp_dir / "qc_enc_repo"
+          qc_dec = temp_dir / "qc_dec_repo"
+
+          # 1. Encrypt & Decrypt ZarNiTho/NUT
+          process_repo(nut_root, nut_dec, "ZarNiTho/NUT", min_size=1024)
+
+          # 2. Encrypt & Decrypt singutarafi1/QC
+          qc_new = process_repo(qc_enc, qc_dec, "singutarafi1/QC", min_size=4096)
+          if qc_new > 0:
+              subprocess.run(["git", "-C", str(qc_enc), "config", "user.name", "github-actions[bot]"], check=True)
+              subprocess.run(["git", "-C", str(qc_enc), "config", "user.email", "41898282+github-actions[bot]@users.noreply.github.com"], check=True)
+              subprocess.run(["git", "-C", str(qc_enc), "add", "-A"], check=True)
+              subprocess.run(["git", "-C", str(qc_enc), "commit", "-m", f"chore: auto-encrypt {qc_new} new loaders from NUT"], check=True)
+              subprocess.run(["git", "-C", str(qc_enc), "push", "origin", "HEAD"], check=True)
+              print("[singutarafi1/QC] Pushed newly encrypted loaders.")
+          PY
 
       - name: Read Previous Manifest Version
         id: prev
@@ -55,7 +156,7 @@ jobs:
           VER=$(python3 -c 'import json,pathlib; p=pathlib.Path("main.json"); print(json.loads(p.read_text()).get("version", 218) if p.is_file() else 218)')
           echo "version=${VER}" >> "$GITHUB_OUTPUT"
 
-      - name: Pre-Clean Corrupt/Encrypted QC Binaries Before Indexing
+      - name: Pre-Clean Corrupt QC Binaries Before Indexing
         run: |
           PURGE_NUT=""
           if [ "${{ inputs.purge_bad_nut_files }}" = "true" ]; then
@@ -63,26 +164,34 @@ jobs:
           fi
           python3 scripts/clean_and_enrich_nut.py \
             --mode preclean \
-            --nut-dir . \
+            --nut-dir "${{ runner.temp }}/nut_dec_repo" \
+            --nut-enc-dir . \
             --qcom-dir "${{ runner.temp }}/qcom_loaders" \
+            --enc-qcom-dir "${{ runner.temp }}/qc_dec_repo" \
             --purge-qcom-temp \
             $PURGE_NUT
 
-      - name: Run Dual-Repo Manifest Indexer
+      - name: Run Tri-Repo Manifest Indexer
         run: |
           python3 scripts/build_final_manifest.py \
-            --nut-dir . \
+            --nut-dir "${{ runner.temp }}/nut_dec_repo" \
+            --out-dir . \
             --qcom-dir "${{ runner.temp }}/qcom_loaders" \
+            --enc-qcom-dir "${{ runner.temp }}/qc_dec_repo" \
             --nut-repo "${{ github.repository }}" \
             --qcom-repo "ZarNiTho/Qualcomm_Loaders" \
-            --branch "${{ github.ref_name || 'main' }}"
+            --enc-qcom-repo "singutarafi1/QC" \
+            --branch "${{ github.ref_name || 'main' }}" \
+            --encrypt-nut
 
       - name: Strict Magic Filter & MBN v6/v7 HWID/PK_HASH Enrichment
         run: |
           python3 scripts/clean_and_enrich_nut.py \
             --mode enrich \
-            --nut-dir . \
+            --nut-dir "${{ runner.temp }}/nut_dec_repo" \
+            --nut-enc-dir . \
             --qcom-dir "${{ runner.temp }}/qcom_loaders" \
+            --enc-qcom-dir "${{ runner.temp }}/qc_dec_repo" \
             --prev-version "${{ steps.prev.outputs.version }}"
 
       - name: Validate Generated JSON & Zero Ghost Links
@@ -98,18 +207,15 @@ jobs:
           print(f"VERIFIED main.json v{m['version']}: clean QC loaders={m['stats']['deduped_qc_loaders']}")
           PY
 
-      - name: Commit & Push Clean Manifests
+      - name: Commit & Push Encrypted NUT Files + Clean Manifests
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add -A final_qc.json spd_manifest.json main.json appcatlog.json report.txt
-          if [ "${{ inputs.purge_bad_nut_files }}" = "true" ]; then
-            git add -A bl/ || true
-          fi
+          git add -A
           if git diff --cached --quiet; then
-            echo "Manifests already up to date."
+            echo "NUT repo & manifests already up to date."
           else
-            git commit -m "chore: rebuild clean & enriched manifests [skip ci]"
+            git commit -m "chore: encrypt NUT loaders & rebuild manifests [skip ci]"
             git pull --rebase origin "${GITHUB_REF_NAME}" || true
             git push origin "HEAD:${GITHUB_REF_NAME}"
           fi
