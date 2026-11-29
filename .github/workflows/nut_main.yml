@@ -15,7 +15,11 @@ on:
   workflow_dispatch:
     inputs:
       purge_bad_nut_files:
-        description: "Also delete corrupt .7z/bad files from ZarNiTho/NUT (e.g. bl/)"
+        description: "Delete corrupt QC .7z/bad files from ZarNiTho/NUT (e.g. bl/)"
+        type: boolean
+        default: false
+      purge_mtk_junk:
+        description: "Delete 0-byte broken bins and .url/.rtf/.mk junk inside MtkBrandModel/"
         type: boolean
         default: false
 
@@ -30,7 +34,7 @@ jobs:
   build-manifests:
     name: Encrypt & Build Unified Manifests (NUT + QC)
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
 
     steps:
       - name: Checkout ZarNiTho/NUT
@@ -57,25 +61,37 @@ jobs:
       - name: Auto-Encrypt Raw Loaders in Both NUT & QC + Decrypt to Temp for Indexing
         env:
           MASTER_KEY: ${{ secrets.MASTER_KEY }}
+          DATA_KEY: ${{ secrets.DATA_KEY }}
         run: |
           python3 - <<'PY'
-          import os, hashlib, subprocess
+          import os
+          import hashlib
+          import subprocess
           from pathlib import Path
           from cryptography.hazmat.primitives import padding as sym_padding
           from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
-          master_key = os.environ.get("MASTER_KEY", "")
+          master_key = (os.environ.get("MASTER_KEY") or os.environ.get("DATA_KEY") or "").strip()
           if not master_key:
-              raise SystemExit("ERROR: MASTER_KEY secret is missing in NUT repo!")
+              raise SystemExit("ERROR: MASTER_KEY (or DATA_KEY) secret is missing in NUT repo!")
 
           AES_KEY = hashlib.sha256(master_key.encode("utf-8")).digest()
 
-          SKIP_DIRS = {".git", ".github", "scripts", ".venv", "venv", "node_modules", "__pycache__"}
+          SKIP_DIRS = {
+              ".git", ".github", "scripts", ".venv", "venv",
+              "node_modules", "__pycache__", ".pytest_cache"
+          }
           IGNORE_EXTS = (
-              ".json", ".md", ".txt", ".yml", ".yaml", ".py", ".sh", ".html", ".htm",
-              ".xml", ".csv", ".log", ".h", ".c", ".cpp", ".kt", ".java", ".7z", ".zip", ".rar"
+              ".json", ".md", ".txt", ".yml", ".yaml", ".py", ".sh",
+              ".html", ".htm", ".xml", ".csv", ".log", ".h", ".c", ".cpp",
+              ".kt", ".java", ".7z", ".zip", ".rar", ".tar", ".gz", ".xz",
+              ".link", ".url", ".rtf", ".mk", ".gitkeep", ".ini", ".db",
+              ".ds_store", ".apk", ".exe", ".pdf"
           )
-          IGNORE_NAMES = ("license", "readme", ".gitignore", ".gitattributes", "device_catalogue.json", "device_catalog.json")
+          IGNORE_NAMES = (
+              "license", "readme", ".gitignore", ".gitattributes",
+              ".gitkeep", "device_catalogue.json", "device_catalog.json"
+          )
 
           def encrypt_bytes(raw_data: bytes) -> bytes:
               iv = os.urandom(16)
@@ -86,6 +102,8 @@ jobs:
               return iv + enc.update(padded) + enc.finalize()
 
           def decrypt_bytes(enc_data: bytes) -> bytes:
+              if len(enc_data) < 32 or (len(enc_data) - 16) % 16 != 0:
+                  raise ValueError(f"Invalid AES-CBC ciphertext length: {len(enc_data)}")
               iv, ct = enc_data[:16], enc_data[16:]
               cipher = Cipher(algorithms.AES(AES_KEY), modes.CBC(iv))
               dec = cipher.decryptor()
@@ -93,40 +111,70 @@ jobs:
               unpadder = sym_padding.PKCS7(128).unpadder()
               return unpadder.update(padded) + unpadder.finalize()
 
-          def process_repo(enc_root: Path, dec_root: Path, label: str, min_size: int = 1024) -> int:
+          def process_repo(
+              enc_root: Path,
+              dec_root: Path,
+              label: str,
+              min_size: int = 32,
+              skip_dec_top_dirs: set[str] | None = None,
+          ) -> int:
               dec_root.mkdir(parents=True, exist_ok=True)
+              skip_dec = {d.lower() for d in (skip_dec_top_dirs or set())}
               newly_enc = 0
               dec_cnt = 0
+              skipped_small = 0
+              bad_enc = 0
+
               for walk_root, dirs, files in os.walk(enc_root):
                   dirs[:] = [d for d in dirs if d.lower() not in SKIP_DIRS and not d.startswith(".")]
                   for fname in files:
                       low = fname.lower()
-                      if low.startswith(".") or low in IGNORE_NAMES or low.endswith(IGNORE_EXTS):
+                      if low.startswith(".") or low in IGNORE_NAMES:
                           continue
+                      clean_low = low[:-4] if low.endswith(".enc") else low
+                      if clean_low.endswith(IGNORE_EXTS):
+                          continue
+
                       fpath = Path(walk_root) / fname
-                      if not fpath.is_file() or fpath.stat().st_size < min_size:
+                      if not fpath.is_file():
+                          continue
+                      fsize = fpath.stat().st_size
+                      if fsize < min_size:
+                          skipped_small += 1
                           continue
 
                       rel = fpath.relative_to(enc_root)
+                      top_dir = rel.parts[0].lower() if rel.parts else ""
+                      write_dec = top_dir not in skip_dec
+
                       if low.endswith(".enc"):
-                          raw_data = decrypt_bytes(fpath.read_bytes())
-                          out_path = dec_root / rel.with_name(fname[:-4])
-                          out_path.parent.mkdir(parents=True, exist_ok=True)
-                          out_path.write_bytes(raw_data)
-                          dec_cnt += 1
+                          try:
+                              raw_data = decrypt_bytes(fpath.read_bytes())
+                          except Exception as e:
+                              print(f"[{label}] WARN: failed to decrypt {rel}: {e}")
+                              bad_enc += 1
+                              continue
+                          if write_dec:
+                              out_path = dec_root / rel.with_name(fname[:-4])
+                              out_path.parent.mkdir(parents=True, exist_ok=True)
+                              out_path.write_bytes(raw_data)
+                              dec_cnt += 1
                       else:
                           raw_data = fpath.read_bytes()
                           enc_path = fpath.with_name(fname + ".enc")
                           enc_path.write_bytes(encrypt_bytes(raw_data))
                           fpath.unlink()
                           newly_enc += 1
+                          if write_dec:
+                              out_path = dec_root / rel
+                              out_path.parent.mkdir(parents=True, exist_ok=True)
+                              out_path.write_bytes(raw_data)
+                              dec_cnt += 1
 
-                          out_path = dec_root / rel
-                          out_path.parent.mkdir(parents=True, exist_ok=True)
-                          out_path.write_bytes(raw_data)
-                          dec_cnt += 1
-
-              print(f"[{label}] Newly encrypted: {newly_enc}, Decrypted to temp: {dec_cnt}")
+              print(
+                  f"[{label}] Newly encrypted: {newly_enc}, Decrypted to temp: {dec_cnt}, "
+                  f"Skipped (<{min_size}B): {skipped_small}, Bad .enc: {bad_enc}"
+              )
               return newly_enc
 
           temp_dir = Path(os.environ["RUNNER_TEMP"])
@@ -135,8 +183,15 @@ jobs:
           qc_enc = temp_dir / "qc_enc_repo"
           qc_dec = temp_dir / "qc_dec_repo"
 
-          # 1. Encrypt & Decrypt ZarNiTho/NUT
-          process_repo(nut_root, nut_dec, "ZarNiTho/NUT", min_size=1024)
+          # 1. Encrypt & Decrypt ZarNiTho/NUT (min_size=32 so 64B payloads & 912B EMI preloaders are never lost!)
+          #    Keep MtkBrandModel/ encrypted in repo, but do NOT export it to nut_dec so QC scanner never touches it.
+          process_repo(
+              nut_root,
+              nut_dec,
+              "ZarNiTho/NUT",
+              min_size=32,
+              skip_dec_top_dirs={"mtkbrandmodel"},
+          )
 
           # 2. Encrypt & Decrypt singutarafi1/QC
           qc_new = process_repo(qc_enc, qc_dec, "singutarafi1/QC", min_size=4096)
@@ -189,6 +244,21 @@ jobs:
             --enc-qcom-dir "${{ runner.temp }}/qc_dec_repo" \
             --prev-version "${{ steps.prev.outputs.version }}"
 
+      - name: Index MtkBrandModel & Verify Zero Data Loss
+        env:
+          MASTER_KEY: ${{ secrets.MASTER_KEY }}
+          DATA_KEY: ${{ secrets.DATA_KEY }}
+        run: |
+          PURGE_MTK=""
+          if [ "${{ inputs.purge_mtk_junk }}" = "true" ]; then
+            PURGE_MTK="--purge-mtk-junk"
+          fi
+          python3 scripts/index_mtk_brand_model.py \
+            --repo-dir . \
+            --repo-name "${{ github.repository }}" \
+            --branch "${{ github.ref_name || 'main' }}" \
+            $PURGE_MTK
+
       - name: Validate Generated JSON & Zero Ghost Links
         run: |
           python3 - <<'PY'
@@ -196,10 +266,33 @@ jobs:
           for fn in ("final_qc.json", "spd_manifest.json", "main.json", "appcatlog.json"):
               data = json.load(open(fn, "r", encoding="utf-8"))
               print(f"OK {fn}: top-keys={list(data.keys())}")
+
           m = json.load(open("main.json", "r", encoding="utf-8"))
-          bad = [e["path"] for items in m["qualcomm"]["loaders"].values() for e in items if e["path"].startswith(("_qcom_loaders/", "bl/"))]
-          assert not bad, f"Ghost/archive paths remained: {bad[:5]}"
-          print(f"VERIFIED main.json v{m['version']}: clean encrypted QC loaders={m['stats']['deduped_qc_loaders']}")
+          bad_qc = [
+              e["path"]
+              for items in m["qualcomm"]["loaders"].values()
+              for e in items
+              if e["path"].startswith(("_qcom_loaders/", "bl/", "MtkBrandModel/"))
+          ]
+          assert not bad_qc, f"Ghost/MTK paths leaked into QC: {bad_qc[:5]}"
+
+          mtk = m["mtk"]
+          da_cnt = len(mtk.get("da", []))
+          pl_cnt = len(mtk.get("preloader", []))
+          pay_cnt = len(mtk.get("loader_payloads", []))
+          bm_cnt = len(mtk.get("brand_models", []))
+
+          assert da_cnt > 0, "MTK DA list is empty!"
+          assert pl_cnt > 500, f"MTK Preloader list unexpectedly low ({pl_cnt})!"
+          assert pay_cnt > 30, f"MTK Payload list unexpectedly low ({pay_cnt})!"
+          assert bm_cnt > 0, "MTK brand_models list is empty!"
+
+          print(
+              f"VERIFIED main.json v{m['version']}: "
+              f"QC={m['stats']['deduped_qc_loaders']}, "
+              f"DA={da_cnt}, Preloaders={pl_cnt}, Payloads={pay_cnt}, "
+              f"MtkBrandModel={bm_cnt}, SPD={len(m.get('spd', []))}"
+          )
           PY
 
       - name: Commit & Push Encrypted NUT Files + Clean Manifests
@@ -210,7 +303,7 @@ jobs:
           if git diff --cached --quiet; then
             echo "NUT repo & manifests already up to date."
           else
-            git commit -m "chore: encrypt NUT loaders & rebuild dual-repo manifests [skip ci]"
+            git commit -m "chore: encrypt NUT loaders & rebuild unified manifests [skip ci]"
             git pull --rebase origin "${GITHUB_REF_NAME}" || true
             git push origin "HEAD:${GITHUB_REF_NAME}"
           fi
