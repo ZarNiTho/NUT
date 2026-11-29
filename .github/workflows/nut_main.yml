@@ -1,4 +1,4 @@
-name: Tri-Repo Encrypted Loader Manifest & Catalog Builder
+name: Dual-Repo Encrypted Loader Manifest & Catalog Builder
 
 on:
   push:
@@ -28,9 +28,9 @@ concurrency:
 
 jobs:
   build-manifests:
-    name: Encrypt & Build Unified Manifests (NUT + QC + Qualcomm_Loaders)
+    name: Encrypt & Build Unified Manifests (NUT + QC)
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 20
 
     steps:
       - name: Checkout ZarNiTho/NUT
@@ -47,12 +47,11 @@ jobs:
       - name: Install cryptography
         run: pip install cryptography
 
-      - name: Clone External Repos (Qualcomm_Loaders & singutarafi1/QC)
+      - name: Clone singutarafi1/QC
         env:
           QC_REPO_TOKEN: ${{ secrets.QC_REPO_TOKEN }}
         run: |
-          rm -rf "${{ runner.temp }}/qcom_loaders" "${{ runner.temp }}/qc_enc_repo" "${{ runner.temp }}/qc_dec_repo" "${{ runner.temp }}/nut_dec_repo"
-          git clone --depth 1 https://github.com/ZarNiTho/Qualcomm_Loaders.git "${{ runner.temp }}/qcom_loaders"
+          rm -rf "${{ runner.temp }}/qc_enc_repo" "${{ runner.temp }}/qc_dec_repo" "${{ runner.temp }}/nut_dec_repo"
           git clone --depth 1 "https://x-access-token:${QC_REPO_TOKEN}@github.com/singutarafi1/QC.git" "${{ runner.temp }}/qc_enc_repo"
 
       - name: Auto-Encrypt Raw Loaders in Both NUT & QC + Decrypt to Temp for Indexing
@@ -166,20 +165,17 @@ jobs:
             --mode preclean \
             --nut-dir "${{ runner.temp }}/nut_dec_repo" \
             --nut-enc-dir . \
-            --qcom-dir "${{ runner.temp }}/qcom_loaders" \
             --enc-qcom-dir "${{ runner.temp }}/qc_dec_repo" \
             --purge-qcom-temp \
             $PURGE_NUT
 
-      - name: Run Tri-Repo Manifest Indexer
+      - name: Run Dual-Repo Manifest Indexer (NUT + QC)
         run: |
           python3 scripts/build_final_manifest.py \
             --nut-dir "${{ runner.temp }}/nut_dec_repo" \
             --out-dir . \
-            --qcom-dir "${{ runner.temp }}/qcom_loaders" \
             --enc-qcom-dir "${{ runner.temp }}/qc_dec_repo" \
             --nut-repo "${{ github.repository }}" \
-            --qcom-repo "ZarNiTho/Qualcomm_Loaders" \
             --enc-qcom-repo "singutarafi1/QC" \
             --branch "${{ github.ref_name || 'main' }}" \
             --encrypt-nut
@@ -190,7 +186,6 @@ jobs:
             --mode enrich \
             --nut-dir "${{ runner.temp }}/nut_dec_repo" \
             --nut-enc-dir . \
-            --qcom-dir "${{ runner.temp }}/qcom_loaders" \
             --enc-qcom-dir "${{ runner.temp }}/qc_dec_repo" \
             --prev-version "${{ steps.prev.outputs.version }}"
 
@@ -204,7 +199,7 @@ jobs:
           m = json.load(open("main.json", "r", encoding="utf-8"))
           bad = [e["path"] for items in m["qualcomm"]["loaders"].values() for e in items if e["path"].startswith(("_qcom_loaders/", "bl/"))]
           assert not bad, f"Ghost/archive paths remained: {bad[:5]}"
-          print(f"VERIFIED main.json v{m['version']}: clean QC loaders={m['stats']['deduped_qc_loaders']}")
+          print(f"VERIFIED main.json v{m['version']}: clean encrypted QC loaders={m['stats']['deduped_qc_loaders']}")
           PY
 
       - name: Commit & Push Encrypted NUT Files + Clean Manifests
@@ -215,7 +210,7 @@ jobs:
           if git diff --cached --quiet; then
             echo "NUT repo & manifests already up to date."
           else
-            git commit -m "chore: encrypt NUT loaders & rebuild manifests [skip ci]"
+            git commit -m "chore: encrypt NUT loaders & rebuild dual-repo manifests [skip ci]"
             git pull --rebase origin "${GITHUB_REF_NAME}" || true
             git push origin "HEAD:${GITHUB_REF_NAME}"
           fi
