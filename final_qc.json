@@ -1,17 +1,17 @@
 {
   "schema_version": 1,
-  "generated_at": "2026-11-29T07:13:09Z",
+  "generated_at": "2026-11-29T10:00:54Z",
   "repos": [
     "ZarNiTho/NUT",
     "singutarafi1/QC"
   ],
   "stats": {
-    "raw_nut_qc": 937,
+    "raw_nut_qc": 866,
     "raw_qcom_repo": 0,
     "raw_enc_qc_repo": 918,
     "deduped_qc_loaders": 1223,
-    "ui_visible_loaders": 516,
-    "auto_detect_only_loaders": 763,
+    "ui_visible_loaders": 494,
+    "auto_detect_only_loaders": 730,
     "xiaomi_sigs": 0,
     "by_auth_mode": {
       "standard": 1082,
