@@ -1,9 +1,7 @@
 #!/usr/bin/env python3
 """
 Production-grade precleaner, binary ELF/MBN validator & metadata enricher for ZarNiTho/NUT.
-Supports nut_main.yml CLI:
-  --mode preclean --nut-dir . --qcom-dir <path> [--purge-qcom-temp] [--purge-nut-bad]
-  --mode enrich   --nut-dir . --qcom-dir <path> [--prev-version <int>]
+Supports encrypted NUT + encrypted singutarafi1/QC + raw Qualcomm_Loaders.
 """
 
 from __future__ import annotations
@@ -23,13 +21,13 @@ CODEWORD_MAGICS = (0x844BDCD1, 0x874BDCD1, 0xD1DC4B84)
 CODEWORD_W1 = 0x73D71034
 HEX16_NAME_RE = re.compile(r"^([0-9a-f]{8})([0-9a-f]{4})([0-9a-f]{4})_([0-9a-f]{8,64})", re.I)
 
-QC_BINARY_EXTS = {".elf", ".mbn", ".melf", ".bin"}
+QC_BINARY_EXTS = {".elf", ".mbn", ".melf", ".bin", ".loader"}
 NON_QC_DIR_NAMES = {
     ".git", ".github", "scripts", "mtk", "preloader", "preloaders", "da",
     "payloads", "loader_payloads", "targets", "spd", "fdl", "tempblu", "sigs",
     "xiaomi_sigs", "sig", "bl",
 }
-BAD_ARCHIVE_EXTS = {".7z", ".zip", ".rar", ".tar", ".gz", ".xz", ".bz2", ".apk", ".exe", ".pdf"}
+BAD_ARCHIVE_EXTS = {".7z", ".zip", ".rar", ".tar", ".gz", ".xz", ".bz2", ".apk", ".exe", ".pdf", ".log"}
 
 OEM_ID_TO_BRAND = {
     0x0001: "nokia_foxconn",
@@ -60,7 +58,6 @@ OEM_ID_TO_BRAND = {
     0x143A: "asus_wingtech",
 }
 
-# Verified real-hardware MBN v6 SOC_HW16 -> Canonical SoC
 SOC_HW16_TO_SOC = {
     0x2013: "MDM9205",
     0x2014: "QCS405",
@@ -95,7 +92,6 @@ SOC_HW16_TO_SOC = {
     0x9007: "SM6225",
 }
 
-# Authoritative 24-bit MSM_HWID (all keys UPPERCASE "0X...") -> Canonical SoC
 HWID_TO_SOC = {
     "0X000460E1": "MSM8953",
     "0X000480E1": "MDM9207",
@@ -201,16 +197,13 @@ def is_valid_qc_bytes(data: bytes) -> Tuple[bool, str]:
             return False, "non_qc_header"
     if b"MTK_BLOADER" in head_ascii or b"MTK_DOWNLOAD_AGENT" in head_ascii:
         return False, "mtk_binary"
-    # 1. Valid ELF32/ELF64 little-endian
     if data[:4] == ELF_MAGIC:
         if data[4] in (1, 2) and data[5] == 1:
             return True, f"elf{32 if data[4] == 1 else 64}"
         return False, "bad_elf_ident"
-    # 2. Legacy Qualcomm Codeword MBN (MSM8909/8916/8936/8939/8974/8x10)
     w0, w1 = struct.unpack_from("<II", data, 0)
     if w0 in CODEWORD_MAGICS and w1 == CODEWORD_W1:
         return True, "mbn_codeword"
-    # 3. Standard 40-byte MBN header (v1..v10)
     if size >= 40:
         img_sz = struct.unpack_from("<I", data, 16)[0]
         if 0 <= w0 <= 0x40 and 1 <= w1 <= 10 and 1024 <= img_sz <= size + 4096:
@@ -378,18 +371,30 @@ def parse_qc_metadata(file_path: Path) -> Optional[Dict[str, Any]]:
     }
 
 
-def resolve_local_file(entry: Dict[str, Any], nut_root: Path, qcom_root: Optional[Path]) -> Optional[Path]:
+def resolve_local_file(
+    entry: Dict[str, Any],
+    nut_root: Path,
+    qcom_root: Optional[Path],
+    enc_qcom_root: Optional[Path] = None,
+) -> Optional[Path]:
     rel_path = str(entry.get("path") or "").lstrip("/")
     if not rel_path:
         return None
     repo = str(entry.get("repo") or "")
     url = str(entry.get("url") or entry.get("raw_url") or "")
+    dec_rel = rel_path[:-4] if rel_path.endswith(".enc") else rel_path
+
+    if ("singutarafi1/QC" in repo or "singutarafi1/QC" in url) and enc_qcom_root:
+        cand_enc = enc_qcom_root / dec_rel
+        if cand_enc.is_file():
+            return cand_enc
+
     is_qcom_repo = ("Qualcomm_Loaders" in repo) or ("Qualcomm_Loaders" in url)
     if is_qcom_repo and qcom_root:
         cand = qcom_root / rel_path
         if cand.is_file():
             return cand
-    cand = nut_root / rel_path
+    cand = nut_root / dec_rel
     if cand.is_file():
         return cand
     if qcom_root:
@@ -476,14 +481,15 @@ def enrich_entry(entry: Dict[str, Any], meta: Dict[str, Any]) -> Dict[str, Any]:
     return entry
 
 
-def preclean_dir(root: Path, label: str, purge: bool) -> Dict[str, int]:
+def preclean_dir(root: Path, label: str, purge: bool, mirror_enc_root: Optional[Path] = None) -> Dict[str, int]:
     counts = Counter()
     if not root or not root.is_dir():
         return dict(counts)
     for fp in root.rglob("*"):
         if not fp.is_file():
             continue
-        rel_parts = [p.lower() for p in fp.relative_to(root).parts[:-1]]
+        rel = fp.relative_to(root)
+        rel_parts = [p.lower() for p in rel.parts[:-1]]
         if any(p in NON_QC_DIR_NAMES for p in rel_parts):
             continue
         ext = fp.suffix.lower()
@@ -491,8 +497,10 @@ def preclean_dir(root: Path, label: str, purge: bool) -> Dict[str, int]:
             counts["bad_archive"] += 1
             if purge:
                 fp.unlink(missing_ok=True)
+                if mirror_enc_root:
+                    (mirror_enc_root / rel.with_name(fp.name + ".enc")).unlink(missing_ok=True)
             continue
-        if ext not in QC_BINARY_EXTS:
+        if ext not in QC_BINARY_EXTS and ext != "":
             continue
         try:
             data = fp.read_bytes()
@@ -503,16 +511,24 @@ def preclean_dir(root: Path, label: str, purge: bool) -> Dict[str, int]:
             counts[f"bad_{reason}"] += 1
             if purge:
                 fp.unlink(missing_ok=True)
+                if mirror_enc_root:
+                    (mirror_enc_root / rel.with_name(fp.name + ".enc")).unlink(missing_ok=True)
         else:
             counts["valid"] += 1
     print(f"[preclean:{label}] purge={purge} stats={dict(counts)}")
     return dict(counts)
 
 
-def run_enrich(nut_root: Path, qcom_root: Optional[Path], prev_version: int) -> None:
-    final_qc_path = nut_root / "final_qc.json"
-    main_path = nut_root / "main.json"
-    report_path = nut_root / "report.txt"
+def run_enrich(
+    nut_root: Path,
+    out_root: Path,
+    qcom_root: Optional[Path],
+    enc_qcom_root: Optional[Path],
+    prev_version: int,
+) -> None:
+    final_qc_path = out_root / "final_qc.json"
+    main_path = out_root / "main.json"
+    report_path = out_root / "report.txt"
 
     if not final_qc_path.is_file():
         print("ERROR: final_qc.json not found", file=sys.stderr)
@@ -528,7 +544,7 @@ def run_enrich(nut_root: Path, qcom_root: Optional[Path], prev_version: int) -> 
         if rel_path.startswith("_qcom_loaders/") or rel_path.startswith("bl/"):
             drop_stats["dropped_bad_dir"] += 1
             continue
-        local_f = resolve_local_file(item, nut_root, qcom_root)
+        local_f = resolve_local_file(item, nut_root, qcom_root, enc_qcom_root)
         if not local_f:
             drop_stats["dropped_missing"] += 1
             continue
@@ -553,7 +569,6 @@ def run_enrich(nut_root: Path, qcom_root: Optional[Path], prev_version: int) -> 
     }
     final_qc_path.write_text(json.dumps(fq, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
-    # Sync cleaned QC loaders into main.json (grouped dict: main["qualcomm"]["loaders"][brand])
     if main_path.is_file():
         mj = json.loads(main_path.read_text(encoding="utf-8"))
         grouped: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
@@ -588,22 +603,28 @@ def run_enrich(nut_root: Path, qcom_root: Optional[Path], prev_version: int) -> 
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--mode", choices=("preclean", "enrich"), default="enrich")
-    ap.add_argument("--nut-dir", default=".")
+    ap.add_argument("--nut-dir", default=".", help="Decrypted NUT temp dir")
+    ap.add_argument("--nut-enc-dir", default=".", help="Actual NUT repo dir containing .enc files & JSONs")
     ap.add_argument("--qcom-dir", default="")
+    ap.add_argument("--enc-qcom-dir", default="")
     ap.add_argument("--purge-qcom-temp", action="store_true")
     ap.add_argument("--purge-nut-bad", action="store_true")
     ap.add_argument("--prev-version", type=int, default=0)
     args = ap.parse_args()
 
     nut_root = Path(args.nut_dir).resolve()
+    out_root = Path(args.nut_enc_dir).resolve()
     qcom_root = Path(args.qcom_dir).resolve() if args.qcom_dir and Path(args.qcom_dir).is_dir() else None
+    enc_qcom_root = Path(args.enc_qcom_dir).resolve() if args.enc_qcom_dir and Path(args.enc_qcom_dir).is_dir() else None
 
     if args.mode == "preclean":
         if qcom_root:
             preclean_dir(qcom_root, "qcom_temp", purge=args.purge_qcom_temp)
-        preclean_dir(nut_root, "nut_repo", purge=args.purge_nut_bad)
+        if enc_qcom_root:
+            preclean_dir(enc_qcom_root, "enc_qcom_temp", purge=args.purge_qcom_temp)
+        preclean_dir(nut_root, "nut_repo", purge=args.purge_nut_bad, mirror_enc_root=out_root)
     else:
-        run_enrich(nut_root, qcom_root, args.prev_version)
+        run_enrich(nut_root, out_root, qcom_root, enc_qcom_root, args.prev_version)
     return 0
 
 
