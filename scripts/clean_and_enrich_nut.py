@@ -2,6 +2,7 @@
 """
 Production-grade precleaner, binary ELF/MBN validator & metadata enricher for ZarNiTho/NUT.
 Supports encrypted NUT + encrypted singutarafi1/QC + raw Qualcomm_Loaders.
+Preserves main.json schema (model, chipset, storage_type, file_size) and enforces 100% SHA-256 coverage.
 """
 
 from __future__ import annotations
@@ -20,6 +21,7 @@ ELF_MAGIC = b"\x7fELF"
 CODEWORD_MAGICS = (0x844BDCD1, 0x874BDCD1, 0xD1DC4B84)
 CODEWORD_W1 = 0x73D71034
 HEX16_NAME_RE = re.compile(r"^([0-9a-f]{8})([0-9a-f]{4})([0-9a-f]{4})_([0-9a-f]{8,64})", re.I)
+HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 
 QC_BINARY_EXTS = {".elf", ".mbn", ".melf", ".bin", ".loader"}
 NON_QC_DIR_NAMES = {
@@ -185,6 +187,59 @@ EMMC_ONLY_SOCS = {
     "MSM8937", "MSM8939", "MSM8940", "MSM8952", "MSM8953", "MSM8956", "MSM8976",
     "SDM429", "SDM439", "SDM450", "SDM630", "SDM632", "SDA632", "SDM636", "QM215",
 }
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for blk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(blk)
+    return h.hexdigest()
+
+
+def to_main_qc_entry(l: Dict[str, Any]) -> Dict[str, Any]:
+    """Map enriched QC record to main.json schema without dropping fields."""
+    models = l.get("models") if isinstance(l.get("models"), list) else []
+    model_str = str(l.get("model") or "").strip()
+    if not model_str:
+        model_str = (
+            ", ".join(str(m).strip() for m in models[:3] if str(m).strip())
+            if models
+            else str(l.get("name") or "")
+        )
+    soc = str(l.get("soc") or l.get("chipset") or "").strip()
+    storage = str(l.get("storage") or l.get("storage_type") or "eMMC/UFS").strip()
+    size_val = int(l.get("size") or l.get("file_size") or 0)
+    sha = str(l.get("sha256") or "").strip().lower()
+
+    return {
+        "id": str(l.get("id") or f"qc_{sha[:12]}"),
+        "name": str(l.get("name") or ""),
+        "path": str(l.get("path") or ""),
+        "url": str(l.get("url") or ""),
+        "repo": str(l.get("repo") or ""),
+        "encrypted": bool(l.get("encrypted", False)),
+        "ui_visible": bool(l.get("ui_visible", False)),
+        "brand": str(l.get("brand") or "generic"),
+        "model": model_str,
+        "models": models,
+        "chipset": soc,
+        "soc": soc,
+        "msm_hwid": str(l.get("msm_hwid") or "0x00000000"),
+        "oem_id": str(l.get("oem_id") or ""),
+        "model_id": str(l.get("model_id") or ""),
+        "pk_hash": str(l.get("pk_hash") or ""),
+        "elf_class": int(l.get("elf_class") or 0),
+        "storage_type": storage,
+        "storage": storage,
+        "auth_mode": str(l.get("auth_mode") or "standard"),
+        "bit": str(l.get("bit") or ""),
+        "digest_url": str(l.get("digest_url") or ""),
+        "sig_url": str(l.get("sig_url") or ""),
+        "file_size": size_val,
+        "size": size_val,
+        "sha256": sha,
+    }
 
 
 def is_valid_qc_bytes(data: bytes) -> Tuple[bool, str]:
@@ -552,11 +607,35 @@ def run_enrich(
         if not meta:
             drop_stats["dropped_corrupt_or_encrypted"] += 1
             continue
-        cleaned.append(enrich_entry(dict(item), meta))
+
+        enriched = enrich_entry(dict(item), meta)
+
+        # Ensure decrypted binary size & 64-hex sha256 are always present
+        if not int(enriched.get("size") or enriched.get("file_size") or 0):
+            enriched["size"] = local_f.stat().st_size
+        sha = str(enriched.get("sha256") or "").strip().lower()
+        if not HEX64_RE.match(sha):
+            sha = sha256_file(local_f)
+            drop_stats["sha256_backfilled"] += 1
+        enriched["sha256"] = sha
+
+        cleaned.append(enriched)
         drop_stats["kept"] += 1
+
+    # Fail-closed guard: 100% of QC loaders must have valid 64-hex sha256
+    missing_sha = [
+        str(e.get("path") or e.get("name"))
+        for e in cleaned
+        if not HEX64_RE.match(str(e.get("sha256") or ""))
+    ]
+    if missing_sha:
+        raise SystemExit(
+            f"ERROR: {len(missing_sha)} QC loaders missing valid 64-hex sha256: {missing_sha[:5]}"
+        )
 
     by_brand = Counter(str(x.get("brand") or "generic") for x in cleaned)
     by_auth = Counter(str(x.get("auth_mode") or "standard") for x in cleaned)
+    ui_visible_cnt = sum(1 for x in cleaned if x.get("ui_visible"))
     pk_cnt = sum(1 for x in cleaned if len(str(x.get("pk_hash") or "")) >= 16)
     soc_cnt = sum(1 for x in cleaned if str(x.get("soc") or "").strip())
 
@@ -564,6 +643,8 @@ def run_enrich(
     fq["stats"] = {
         **fq.get("stats", {}),
         "deduped_qc_loaders": len(cleaned),
+        "ui_visible_loaders": ui_visible_cnt,
+        "auto_detect_only_loaders": len(cleaned) - ui_visible_cnt,
         "by_brand": dict(sorted(by_brand.items(), key=lambda kv: (-kv[1], kv[0]))),
         "by_auth_mode": dict(sorted(by_auth.items(), key=lambda kv: (-kv[1], kv[0]))),
     }
@@ -573,13 +654,17 @@ def run_enrich(
         mj = json.loads(main_path.read_text(encoding="utf-8"))
         grouped: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
         for entry in cleaned:
-            grouped[str(entry.get("brand") or "generic")].append(entry)
+            main_entry = to_main_qc_entry(entry)
+            grouped[main_entry["brand"]].append(main_entry)
+
         qc_sec = mj.setdefault("qualcomm", {})
         qc_sec["loaders"] = {b: grouped[b] for b in sorted(grouped.keys())}
         if "count" in qc_sec:
             qc_sec["count"] = len(cleaned)
         if isinstance(mj.get("stats"), dict):
             mj["stats"]["deduped_qc_loaders"] = len(cleaned)
+            mj["stats"]["ui_visible_loaders"] = ui_visible_cnt
+            mj["stats"]["auto_detect_only_loaders"] = len(cleaned) - ui_visible_cnt
             if "by_brand" in mj["stats"]:
                 mj["stats"]["by_brand"] = fq["stats"]["by_brand"]
             if "by_auth_mode" in mj["stats"]:
@@ -590,6 +675,7 @@ def run_enrich(
 
     summary = (
         f"[enrich] final_qc: {len(raw_loaders)} -> {len(cleaned)} valid | "
+        f"SHA256: {len(cleaned)}/{len(cleaned)} (100.0%) | "
         f"PK_HASH: {pk_cnt}/{len(cleaned)} ({100.0 * pk_cnt / max(1, len(cleaned)):.1f}%) | "
         f"SoC: {soc_cnt}/{len(cleaned)} ({100.0 * soc_cnt / max(1, len(cleaned)):.1f}%) | "
         f"{dict(drop_stats)}"
