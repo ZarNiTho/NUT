@@ -259,39 +259,77 @@ jobs:
             --branch "${{ github.ref_name || 'main' }}" \
             $PURGE_MTK
 
-      - name: Validate Generated JSON & Zero Ghost Links
+      - name: Validate Generated JSON, Schema & 100% SHA-256 Coverage
         run: |
           python3 - <<'PY'
           import json
+          import re
+
+          hex64 = re.compile(r"^[0-9a-fA-F]{64}$")
+
           for fn in ("final_qc.json", "spd_manifest.json", "main.json", "appcatlog.json"):
               data = json.load(open(fn, "r", encoding="utf-8"))
               print(f"OK {fn}: top-keys={list(data.keys())}")
 
           m = json.load(open("main.json", "r", encoding="utf-8"))
+
+          # 1. QC schema + ghost-path + 100% sha256 check
+          qc_items = [e for items in m["qualcomm"]["loaders"].values() for e in items]
           bad_qc = [
-              e["path"]
-              for items in m["qualcomm"]["loaders"].values()
-              for e in items
+              e["path"] for e in qc_items
               if e["path"].startswith(("_qcom_loaders/", "bl/", "MtkBrandModel/"))
           ]
           assert not bad_qc, f"Ghost/MTK paths leaked into QC: {bad_qc[:5]}"
 
+          required_qc_fields = ("model", "chipset", "storage_type", "file_size", "sha256")
+          missing_qc_fields = [
+              (e.get("path"), [k for k in required_qc_fields if k not in e])
+              for e in qc_items
+              if any(k not in e for k in required_qc_fields)
+          ]
+          assert not missing_qc_fields, f"QC entries missing schema fields: {missing_qc_fields[:5]}"
+
+          bad_qc_sha = [e.get("path") for e in qc_items if not hex64.match(str(e.get("sha256") or ""))]
+          assert not bad_qc_sha, f"QC entries missing valid sha256 ({len(bad_qc_sha)}): {bad_qc_sha[:5]}"
+
+          # 2. MTK 100% sha256 check (brand_model_link 0-byte alias pointers exempt)
           mtk = m["mtk"]
-          da_cnt = len(mtk.get("da", []))
-          pl_cnt = len(mtk.get("preloader", []))
-          pay_cnt = len(mtk.get("loader_payloads", []))
-          bm_cnt = len(mtk.get("brand_models", []))
+          da_list = mtk.get("da", [])
+          pl_list = mtk.get("preloader", [])
+          pay_list = mtk.get("loader_payloads", [])
+          bm_list = mtk.get("brand_models", [])
 
-          assert da_cnt > 0, "MTK DA list is empty!"
-          assert pl_cnt > 500, f"MTK Preloader list unexpectedly low ({pl_cnt})!"
-          assert pay_cnt > 30, f"MTK Payload list unexpectedly low ({pay_cnt})!"
-          assert bm_cnt > 0, "MTK brand_models list is empty!"
+          assert len(da_list) > 0, "MTK DA list is empty!"
+          assert len(pl_list) > 500, f"MTK Preloader list unexpectedly low ({len(pl_list)})!"
+          assert len(pay_list) > 30, f"MTK Payload list unexpectedly low ({len(pay_list)})!"
+          assert len(bm_list) > 0, "MTK brand_models list is empty!"
 
+          for label, entries in (
+              ("mtk.da", da_list),
+              ("mtk.preloader", pl_list),
+              ("mtk.loader_payloads", pay_list),
+              ("mtk.brand_models", [e for e in bm_list if e.get("category") != "brand_model_link"]),
+          ):
+              bad = [e.get("path") for e in entries if not hex64.match(str(e.get("sha256") or ""))]
+              assert not bad, f"{label} missing valid sha256 ({len(bad)}): {bad[:5]}"
+
+          # 3. SPD 100% fdl1Sha256 & fdl2Sha256 check
+          spd_list = m.get("spd", [])
+          bad_spd = [
+              e.get("id") for e in spd_list
+              if not (
+                  hex64.match(str(e.get("fdl1Sha256") or ""))
+                  and hex64.match(str(e.get("fdl2Sha256") or ""))
+              )
+          ]
+          assert not bad_spd, f"SPD entries missing valid fdl1/fdl2 sha256 ({len(bad_spd)}): {bad_spd[:5]}"
+
+          link_cnt = sum(1 for e in bm_list if e.get("category") == "brand_model_link")
           print(
-              f"VERIFIED main.json v{m['version']}: "
-              f"QC={m['stats']['deduped_qc_loaders']}, "
-              f"DA={da_cnt}, Preloaders={pl_cnt}, Payloads={pay_cnt}, "
-              f"MtkBrandModel={bm_cnt}, SPD={len(m.get('spd', []))}"
+              f"VERIFIED 100% SHA256 main.json v{m['version']}: "
+              f"QC={len(qc_items)}, DA={len(da_list)}, Preloaders={len(pl_list)}, "
+              f"Payloads={len(pay_list)}, MtkBrandModel={len(bm_list)} (links={link_cnt}), "
+              f"SPD={len(spd_list)}"
           )
           PY
 
